@@ -29,6 +29,8 @@ from PIL import Image
 from pydantic import BaseModel, Field, HttpUrl
 from pypdf import PdfReader
 
+from trust import TRUST_LEVELS, classify_url
+
 DetectorFactory.seed = 0  # make language detection deterministic
 
 MODEL_PATH = Path("models/model.joblib")
@@ -76,6 +78,10 @@ class Source(BaseModel):
     title: str
     url: str
     snippet: str
+    domain: str = ""
+    trust_score: int = 45        # 0-100
+    trust_level: str = "unknown"  # most_trusted | trusted | unknown | low_trust | least_trusted
+    trust_reason: str = ""
 
 
 class Prediction(BaseModel):
@@ -94,7 +100,11 @@ class AnalysisResult(Prediction):
     original_preview: str
     english_preview: str
     searched_web: bool
-    sources: List[Source]
+    sources: List[Source]                 # all results, most trusted first
+    most_trusted_sources: List[Source]    # trust_level == most_trusted
+    least_trusted_sources: List[Source]   # trust_level == low_trust or least_trusted
+    trust_summary: dict                   # count of sources per trust level
+    input_source: Optional[Source] = None  # trust rating of the submitted URL (URL input only)
 
 
 # ----------------------------- scoring -----------------------------
@@ -243,27 +253,40 @@ def translate_to_english(text: str):
 
 # ---------------------------- web search ----------------------------
 
-def web_search(english_text: str, max_results: int = 5) -> List[Source]:
+def make_source(title: str, url: str, snippet: str) -> Source:
+    return Source(title=title, url=url, snippet=snippet, **classify_url(url))
+
+
+def web_search(english_text: str, max_results: int = 8) -> List[Source]:
+    """Search the web and return results rated for trust, most trusted first."""
     query = re.sub(r"\s+", " ", english_text)[:150].strip() + " fact check"
     try:
         with DDGS() as ddgs:
             results = list(ddgs.text(query, max_results=max_results))
     except Exception:
         return []
-    return [
-        Source(
-            title=r.get("title", "")[:200],
-            url=r.get("href", ""),
-            snippet=r.get("body", "")[:240],
-        )
+    sources = [
+        make_source(r.get("title", "")[:200], r.get("href", ""), r.get("body", "")[:240])
         for r in results
         if r.get("href", "").startswith(("http://", "https://"))
     ]
+    return sorted(sources, key=lambda s: s.trust_score, reverse=True)
+
+
+def split_by_trust(sources: List[Source]):
+    summary = {level: 0 for level in TRUST_LEVELS}
+    for s in sources:
+        summary[s.trust_level] += 1
+    most = [s for s in sources if s.trust_level == "most_trusted"]
+    least = [s for s in sources if s.trust_level in ("low_trust", "least_trusted")]
+    return summary, most, least
 
 
 # ----------------------------- pipeline -----------------------------
 
-def analyze_text(raw: str, input_type: str, force_search: bool) -> AnalysisResult:
+def analyze_text(
+    raw: str, input_type: str, force_search: bool, source_url: Optional[str] = None
+) -> AnalysisResult:
     raw = re.sub(r"\s+", " ", raw).strip()
     if len(raw) < 30:
         raise HTTPException(status_code=422, detail="Need at least 30 characters of text.")
@@ -275,6 +298,8 @@ def analyze_text(raw: str, input_type: str, force_search: bool) -> AnalysisResul
     uncertain = 45 <= pred.truth_score < 65
     do_search = force_search or uncertain
     sources = web_search(english) if do_search else []
+    summary, most_trusted, least_trusted = split_by_trust(sources)
+    input_source = make_source("Submitted URL", source_url, "") if source_url else None
 
     return AnalysisResult(
         **pred.model_dump(),
@@ -285,6 +310,10 @@ def analyze_text(raw: str, input_type: str, force_search: bool) -> AnalysisResul
         english_preview=english[:500],
         searched_web=do_search,
         sources=sources,
+        most_trusted_sources=most_trusted,
+        least_trusted_sources=least_trusted,
+        trust_summary=summary,
+        input_source=input_source,
     )
 
 
@@ -308,12 +337,14 @@ async def analyze(
     file: Optional[UploadFile] = File(None),
     search_web: bool = Form(False),
 ):
+    source_url = None
     if input_type == "text":
         raw = text or ""
     elif input_type == "url":
         if not url or not url.startswith(("http://", "https://")):
             raise HTTPException(status_code=422, detail="Enter a full URL starting with http:// or https://")
         raw = extract_from_url(url)
+        source_url = url
     elif input_type == "pdf":
         raw = extract_from_pdf(await read_upload(file))
     elif input_type == "image":
@@ -321,7 +352,7 @@ async def analyze(
     else:
         raise HTTPException(status_code=422, detail="input_type must be text, pdf, url or image.")
 
-    return analyze_text(raw, input_type, search_web)
+    return analyze_text(raw, input_type, search_web, source_url)
 
 
 # Simple JSON endpoints, kept for API clients
@@ -332,4 +363,4 @@ def predict(req: TextRequest):
 
 @app.post("/predict-url", response_model=AnalysisResult)
 def predict_url(req: UrlRequest):
-    return analyze_text(extract_from_url(str(req.url)), "url", False)
+    return analyze_text(extract_from_url(str(req.url)), "url", False, str(req.url))
