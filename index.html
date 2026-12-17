@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>News Detector</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c1f24; --muted:#6b7280; --line:#e3e6ea; --accent:#2f5bea; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:720px; margin:32px auto; padding:0 16px 48px; }
+  h1 { font-size:1.5rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  label { display:block; font-weight:600; margin-bottom:6px; }
+  select, input[type=text], input[type=url], textarea {
+    width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; background:#fff;
+  }
+  textarea { min-height:160px; resize:vertical; }
+  input[type=file] { width:100%; padding:10px; border:1px dashed var(--line); border-radius:8px; background:#fafbfc; }
+  .field { margin-top:16px; }
+  .check { display:flex; align-items:center; gap:8px; margin-top:16px; font-weight:400; }
+  .check input { width:auto; }
+  button { margin-top:18px; padding:11px 20px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:wait; }
+  .error { color:#b42318; background:#fef3f2; border:1px solid #fecdca; padding:10px 12px; border-radius:8px; margin-top:16px; }
+  .gauge { height:22px; background:#e9ecf0; border-radius:999px; overflow:hidden; margin:14px 0 6px; }
+  .gauge > div { height:100%; width:0; transition:width .6s ease, background .6s ease; }
+  .score { font-size:2.2rem; font-weight:700; line-height:1; }
+  .verdict { font-weight:600; margin-top:4px; }
+  .badges { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .badge { font-size:.8rem; background:#eef1f6; color:#364152; padding:4px 10px; border-radius:999px; }
+  details { margin-top:14px; }
+  summary { cursor:pointer; font-weight:600; }
+  pre { white-space:pre-wrap; background:#f6f7f9; padding:10px; border-radius:8px; margin:8px 0 0; font:inherit; }
+  .src { padding:10px 0; border-top:1px solid var(--line); }
+  .src:first-child { border-top:0; }
+  .src a { font-weight:600; color:var(--accent); text-decoration:none; }
+  .src p { margin:4px 0 0; color:var(--muted); font-size:.9rem; }
+  .note { color:var(--muted); font-size:.85rem; margin-top:14px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>News Detector</h1>
+  <p class="sub">Check how likely a news item is to be true. Works with any language.</p>
+
+  <form id="form" class="card">
+    <label for="input_type">What do you want to check?</label>
+    <select id="input_type">
+      <option value="text">Paste text</option>
+      <option value="pdf">PDF file</option>
+      <option value="url">URL (web link)</option>
+      <option value="image">Image (screenshot or photo)</option>
+    </select>
+
+    <div class="field" id="field-text">
+      <label for="text">Article text</label>
+      <textarea id="text" placeholder="Paste the headline and article here, in any language..."></textarea>
+    </div>
+    <div class="field" id="field-pdf" hidden>
+      <label for="pdf">PDF file</label>
+      <input type="file" id="pdf" accept="application/pdf,.pdf">
+    </div>
+    <div class="field" id="field-url" hidden>
+      <label for="url">Article URL</label>
+      <input type="url" id="url" placeholder="https://example.com/news/article">
+    </div>
+    <div class="field" id="field-image" hidden>
+      <label for="image">Image</label>
+      <input type="file" id="image" accept="image/*">
+    </div>
+
+    <label class="check"><input type="checkbox" id="search"> Also search the web for related coverage</label>
+
+    <button type="submit" id="go">Analyze</button>
+    <div id="error" class="error" hidden></div>
+  </form>
+
+  <section id="result" class="card" hidden>
+    <div class="score" id="score"></div>
+    <div class="verdict" id="verdict"></div>
+    <div class="gauge"><div id="bar"></div></div>
+    <div class="badges" id="badges"></div>
+
+    <details id="orig-box">
+      <summary>Extracted text</summary>
+      <pre id="orig"></pre>
+    </details>
+    <details id="eng-box" hidden>
+      <summary>English translation</summary>
+      <pre id="eng"></pre>
+    </details>
+
+    <div id="sources-box" hidden>
+      <h3 style="margin:18px 0 4px">Related coverage on the web</h3>
+      <div id="sources"></div>
+    </div>
+
+    <p class="note">The score reflects how much the writing resembles real news in the training data. It does not verify the facts. Check the sources before you trust or share a story.</p>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const types = ["text", "pdf", "url", "image"];
+
+  function showField() {
+    types.forEach((t) => { $("field-" + t).hidden = t !== $("input_type").value; });
+  }
+  $("input_type").addEventListener("change", showField);
+  showField();
+
+  function showError(msg) {
+    $("error").textContent = msg;
+    $("error").hidden = false;
+  }
+
+  function badge(text) {
+    const s = document.createElement("span");
+    s.className = "badge";
+    s.textContent = text;
+    return s;
+  }
+
+  function render(d) {
+    $("score").textContent = d.truth_score.toFixed(0) + "% true";
+    $("verdict").textContent = d.verdict;
+    $("bar").style.width = d.truth_score + "%";
+    $("bar").style.background = "hsl(" + Math.round(d.truth_score * 1.2) + ", 70%, 45%)";
+
+    const badges = $("badges");
+    badges.replaceChildren(
+      badge("Input: " + d.input_type),
+      badge("Language: " + d.detected_language),
+      badge(d.translated ? "Translated to English" : "No translation needed"),
+      badge("Model label: " + d.label)
+    );
+
+    $("orig").textContent = d.original_preview;
+    $("eng").textContent = d.english_preview;
+    $("eng-box").hidden = !d.translated;
+
+    const list = $("sources");
+    list.replaceChildren();
+    d.sources.forEach((s) => {
+      const row = document.createElement("div");
+      row.className = "src";
+      const a = document.createElement("a");
+      a.href = s.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = s.title || s.url;
+      const p = document.createElement("p");
+      p.textContent = s.snippet;
+      row.append(a, p);
+      list.append(row);
+    });
+    $("sources-box").hidden = !d.searched_web || d.sources.length === 0;
+
+    $("result").hidden = false;
+    $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  $("form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("error").hidden = true;
+    const type = $("input_type").value;
+    const fd = new FormData();
+    fd.append("input_type", type);
+    fd.append("search_web", $("search").checked);
+
+    if (type === "text") {
+      fd.append("text", $("text").value);
+    } else if (type === "url") {
+      fd.append("url", $("url").value.trim());
+    } else {
+      const f = $(type).files[0];
+      if (!f) return showError("Please choose a file first.");
+      fd.append("file", f);
+    }
+
+    const btn = $("go");
+    btn.disabled = true;
+    btn.textContent = "Analyzing...";
+    try {
+      const res = await fetch("/analyze", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        const detail = typeof data.detail === "string" ? data.detail : "Something went wrong.";
+        throw new Error(detail);
+      }
+      render(data);
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Analyze";
+    }
+  });
+</script>
+</body>
+</html>
